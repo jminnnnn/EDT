@@ -1,0 +1,13 @@
+# 파이썬 3.9 이상 권장
+dart-fss>=0.4.14        # OpenDART API 클라이언트 + 상장회사 목록(KIND) 조회
+yfinance>=0.2.40        # 시가총액 / 주가 / 펀더멘털 (pykrx 대신 사용)
+pandas>=2.0
+numpy>=1.24
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=4.9               # 공시 원문 XML 파싱 속도 향상 (없으면 html.parser 사용)
+feedparser>=6.0         # 구글 뉴스 RSS
+streamlit>=1.30
+plotly>=5.18
+XlsxWriter>=3.1         # 엑셀 다운로드
+finance-datareader>=0.9.90   # 급등주 스크리너 탭: 시세/시가총액/업종 조회
