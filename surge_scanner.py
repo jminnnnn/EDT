@@ -29,6 +29,7 @@ import io
 import re
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
@@ -72,16 +73,57 @@ SUMMARY_ROW_NAMES = {"계", "합계", "소계", "총계"}
 PLEDGE_RESN_KEYWORDS = ["담보", "질권"]
 DEFAULT_PLEDGE_KEYWORDS = "주식담보대출, 주식담보, 담보제공, 환매조건부, Repo"
 
+# ──────────────────────────────────────────────────────────────────────────
+# 네트워크 호출 타임아웃 보호
+# ──────────────────────────────────────────────────────────────────────────
+# FinanceDataReader/dart-fss 의 일부 함수는 자체 타임아웃이 없어서, 응답이
+# 안 오면 스크립트 전체가 무한정 멈춘다. 로컬(국내 네트워크)에서는 보통
+# 문제없이 빠르게 응답하지만, Streamlit Community Cloud 는 해외(미국)
+# 데이터센터에서 실행되고 여러 앱이 IP를 공유하기 때문에, 국내 시세
+# 데이터 소스(KRX/네이버 등, FinanceDataReader 가 사용)나 OpenDART 접속이
+# 눈에 띄게 느려지거나 아예 응답이 없는 경우가 흔하다 — 이게 "로컬에서는
+# 되는데 배포하면 계속 로딩만 되고 멈춘다"의 가장 흔한 원인이다.
+# 아래 헬퍼로 이런 호출을 감싸서, 정해진 시간(NET_TIMEOUT_SEC) 안에 응답이
+# 없으면 그 호출만 실패 처리하고 넘어가게 만든다 — 앱 전체가 멈추는 대신
+# "일부 조회 실패"로 끝난다.
+NET_TIMEOUT_SEC = 20
+_NETWORK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="surge_net")
+
+
+def _with_timeout(fn: Callable, *args, timeout: float = NET_TIMEOUT_SEC, **kwargs):
+    """fn(*args, **kwargs) 을 timeout 초 안에 끝내지 못하면 None 을 반환한다.
+
+    타임아웃된 스레드 자체는 백그라운드에서 계속 돌다가 끝나지만(파이썬은
+    스레드를 강제 종료할 수 없음), 메인 스크립트는 더 기다리지 않고 다음
+    종목으로 넘어간다 — 무한 로딩 대신 "일부 실패"로 끝나게 하는 것이 목적이다.
+    """
+    future = _NETWORK_EXECUTOR.submit(fn, *args, **kwargs)
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        return None
+    except Exception:
+        return None
+
 
 # ──────────────────────────────────────────────────────────────────────────
 # 데이터 로딩 함수 (캐시 처리) — app5.py 원본과 동일
 # ──────────────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def load_universe(selected_markets: tuple) -> pd.DataFrame:
-    """KOSPI/KOSDAQ 종목 리스트 + 시가총액 + 업종 정보 로드."""
+    """KOSPI/KOSDAQ 종목 리스트 + 시가총액 + 업종 정보 로드.
+
+    fdr.StockListing() 은 자체 타임아웃이 없어서, 이 소스에 접속이 안 되면
+    (예: Streamlit Cloud 처럼 해외 서버에서 실행돼 국내 데이터 소스 접속이
+    막히거나 매우 느린 경우) 여기서 스크립트 전체가 무한정 멈춘다. 이를
+    막기 위해 _with_timeout() 으로 감싸 일정 시간 안에 응답이 없으면
+    그 시장은 건너뛴다.
+    """
     dfs = []
     for m in selected_markets:
-        df = fdr.StockListing(m)
+        df = _with_timeout(fdr.StockListing, m)
+        if df is None or df.empty:
+            continue
         df["Market"] = m
         dfs.append(df)
     if not dfs:
@@ -129,9 +171,8 @@ def load_universe(selected_markets: tuple) -> pd.DataFrame:
     if universe["Sector"].isna().any():
         industry_frames = []
         for m in selected_markets:
-            try:
-                desc_df = fdr.StockListing(f"{m}-DESC")
-            except Exception:
+            desc_df = _with_timeout(fdr.StockListing, f"{m}-DESC")
+            if desc_df is None or desc_df.empty:
                 continue
             desc_col_map = {}
             for c in desc_df.columns:
@@ -157,15 +198,18 @@ def load_universe(selected_markets: tuple) -> pd.DataFrame:
     return universe.reset_index(drop=True)
 
 
+# 종목별로 최대 200번까지 반복 호출되므로(스캔할 종목 수만큼), 시장 리스트
+# 조회(NET_TIMEOUT_SEC=20초)보다 짧은 타임아웃을 쓴다 — 응답이 없는 소스를
+# 붙잡고 종목마다 오래 기다리지 않기 위해서다.
+PRICE_HISTORY_TIMEOUT_SEC = 10
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_price_history(code: str, start, end) -> Optional[pd.DataFrame]:
-    try:
-        df = fdr.DataReader(code, start, end)
-        if df is None or df.empty:
-            return None
-        return df
-    except Exception:
+    df = _with_timeout(fdr.DataReader, code, start, end, timeout=PRICE_HISTORY_TIMEOUT_SEC)
+    if df is None or df.empty:
         return None
+    return df
 
 
 def compute_surge(df: Optional[pd.DataFrame], today) -> Optional[Dict]:
@@ -231,9 +275,11 @@ def get_dart_client(api_key: str):
         return None
     try:
         dart_fss.set_api_key(api_key=api_key)
-        return dart_fss.get_corp_list()
     except Exception:
         return None
+    # get_corp_list() 는 전체 상장기업 목록을 내려받는 무거운 호출이라, 이 소스
+    # 접속이 안 되면 여기서 스크립트 전체가 멈춘다 — 타임아웃으로 보호한다.
+    return _with_timeout(dart_fss.get_corp_list, timeout=NET_TIMEOUT_SEC)
 
 
 def find_dart_corp_code(corp_list, stock_code: str) -> Optional[str]:
@@ -253,16 +299,13 @@ def get_dart_company_address(corp_code: Optional[str], api_key: str) -> Dict:
         return {"address": None, "status": "기업코드 없음"}
     if not api_key:
         return {"address": None, "status": "DART Key 미입력"}
-    try:
-        info = dart_fss.api.filings.get_corp_info(corp_code=corp_code)
-        if not isinstance(info, dict):
-            return {"address": None, "status": "조회 실패/데이터 없음"}
-        address = info.get("adres")
-        if address:
-            return {"address": str(address).strip(), "status": "OK"}
+    info = _with_timeout(dart_fss.api.filings.get_corp_info, corp_code=corp_code)
+    if not isinstance(info, dict):
         return {"address": None, "status": "조회 실패/데이터 없음"}
-    except Exception:
-        return {"address": None, "status": "조회 실패/데이터 없음"}
+    address = info.get("adres")
+    if address:
+        return {"address": str(address).strip(), "status": "OK"}
+    return {"address": None, "status": "조회 실패/데이터 없음"}
 
 
 def get_dart_financials(corp_code: Optional[str], api_key: str, years_to_try) -> Dict:
@@ -271,7 +314,8 @@ def get_dart_financials(corp_code: Optional[str], api_key: str, years_to_try) ->
     for yr in years_to_try:
         for fs_div in ("CFS", "OFS"):
             try:
-                data = dart_fss.api.finance.fnltt_singl_acnt_all(
+                data = _with_timeout(
+                    dart_fss.api.finance.fnltt_singl_acnt_all,
                     corp_code=corp_code, bsns_year=str(yr), reprt_code="11011",
                     fs_div=fs_div, api_key=api_key,
                 )
@@ -310,7 +354,8 @@ def get_major_shareholder_group(corp_code: Optional[str], api_key: str, report_a
 
     for yr, reprt_code in report_attempts:
         try:
-            data = dart_fss.api.info.hyslr_sttus(
+            data = _with_timeout(
+                dart_fss.api.info.hyslr_sttus,
                 corp_code=corp_code, bsns_year=str(yr), reprt_code=reprt_code, api_key=api_key
             )
             records = data.get("list", []) if isinstance(data, dict) else []
@@ -374,7 +419,8 @@ def find_latest_report(corp_code: Optional[str], api_key: str, years_to_try, pbl
         return None
     for yr in years_to_try:
         try:
-            data = dart_fss.api.filings.search_filings(
+            data = _with_timeout(
+                dart_fss.api.filings.search_filings,
                 corp_code=corp_code, bgn_de=f"{yr}0101", end_de=f"{yr}1231",
                 pblntf_detail_ty=pblntf_detail_ty, last_reprt_at="Y",
             )
@@ -670,6 +716,14 @@ def run_screening(
     results = []
     total = len(universe)
 
+    # 시세 데이터 소스에 아예 접속이 안 되는 상황(예: 이 서버에서 국내 데이터
+    # 소스가 막혀있음)이면 종목마다 타임아웃을 다 채우며 기다리다 결국 아무
+    # 결과도 없이 끝나버린다. 앞쪽 몇 종목이 연속으로 전부 실패하면 그 즉시
+    # 중단하고 원인을 알려준다 — 나머지 종목까지 똑같이 실패하며 오래
+    # 기다리게 하지 않기 위해서다.
+    consecutive_failures = 0
+    FAILURE_CIRCUIT_BREAK = 8
+
     for i, row in enumerate(universe.itertuples(index=False)):
         code = getattr(row, "Code")
         name = getattr(row, "Name")
@@ -678,6 +732,20 @@ def run_screening(
         sector = getattr(row, "Sector", "N/A")
 
         df = get_price_history(code, start_date, today)
+        if df is None:
+            consecutive_failures += 1
+            if consecutive_failures >= FAILURE_CIRCUIT_BREAK and i + 1 >= FAILURE_CIRCUIT_BREAK:
+                progress.empty()
+                st.error(
+                    f"연속 {consecutive_failures}개 종목의 시세 데이터를 가져오지 못해 스크리닝을 중단합니다. "
+                    "이 서버에서 국내 시세 데이터 소스(FinanceDataReader)에 접속이 안 되거나 너무 느린 "
+                    "것으로 보입니다. Streamlit Community Cloud처럼 해외 서버에서 실행 중이면 국내 데이터 "
+                    "소스 접속이 막히거나 느린 경우가 흔합니다 — 잠시 후 다시 시도하거나, 다른 호스팅 "
+                    "환경을 고려해보세요."
+                )
+                return None
+        else:
+            consecutive_failures = 0
         surge = compute_surge(df, today)
 
         if surge is not None and surge["surge_pct"] >= surge_threshold:

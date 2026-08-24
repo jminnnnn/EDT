@@ -1,0 +1,17 @@
+# 비밀 값 — 절대 커밋 금지
+.env
+.streamlit/secrets.toml
+
+# 파이썬
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 공시 원문 임시 저장 폴더
+.tmp_docs/
+
+# OS/에디터
+.DS_Store
+.idea/
+.vscode/
